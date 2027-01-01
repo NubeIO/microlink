@@ -952,8 +952,10 @@ static int do_h2_preface(microlink_t *ml, ml_noise_state_t *noise) {
              pos, (unsigned long)(ML_H2_BUFFER_SIZE / 1024));
 
     /* Read and process server's response (SETTINGS, SETTINGS_ACK, WINDOW_UPDATE, etc.) */
-    uint8_t recv_buf[4096];
-    int recv_len = noise_recv(ml, noise, recv_buf, sizeof(recv_buf));
+    uint8_t *recv_buf = ml_psram_malloc(4096);
+    if (!recv_buf) return -1;
+    int recv_len = noise_recv(ml, noise, recv_buf, 4096);
+    free(recv_buf);
     if (recv_len < 0) {
         ESP_LOGW(TAG, "No immediate H2 response from server (may come later)");
         /* Not fatal - server may send its frames later */
@@ -1482,8 +1484,17 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         if (peers && cJSON_IsArray(peers)) full_list = true;
     }
     if (full_list) {
-        gen = ++s_netmap_gen;
-        if (gen == 0) gen = ++s_netmap_gen;   /* 0 means "delta" */
+        if (ml->coord_st.lp.gen) {
+            gen = ml->coord_st.lp.gen;
+        } else {
+            gen = ++s_netmap_gen;
+            if (gen == 0) gen = ++s_netmap_gen;   /* 0 means "delta" */
+            ml->coord_st.lp.gen = gen;
+        }
+    }
+    if (cJSON_GetObjectItem(root, "SyncDone")) {
+        gen = ml->coord_st.lp.gen;
+        goto sync_done;   /* every element of the list has been handled */
     }
     if (!peers || !cJSON_IsArray(peers)) {
         /* Normal for delta updates (PeersRemoved, PeersChangedPatch only) */
@@ -1491,7 +1502,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     }
 
     int count = cJSON_GetArraySize(peers);
-    ESP_LOGI(TAG, "MapResponse: %d peers", count);
+    (void)count;
 
     cJSON *peer;
     cJSON_ArrayForEach(peer, peers) {
@@ -1621,7 +1632,12 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     /* After a COMPLETE peer list, tell wg_mgr to drop every peer that wasn't
      * in it (removed/revoked nodes, stale NVS-cached peers). Skipped if any
      * add was dropped, so a full queue can never evict a live peer. */
-    if (full_list) {
+    if (full_list && dropped_any) ml->coord_st.lp.dropped = true;
+    goto check_removed;
+
+sync_done:
+    {
+        dropped_any = ml->coord_st.lp.dropped;
         if (dropped_any) {
             ESP_LOGW(TAG, "Full peer list partially queued; skipping stale-peer sweep");
         } else {
@@ -1948,17 +1964,17 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
  * MapResponse. Does nothing for MapResponses without a DERPMap (e.g.
  * incremental updates). Called from both the Stream=false one-shot fetch
  * and the streaming_map_fetch path (extracted from do_fetch_peers). */
-static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
-    cJSON *derp_map = cJSON_GetObjectItem(map_json, "DERPMap");
-    if (!derp_map) return;
-    cJSON *regions = cJSON_GetObjectItem(derp_map, "Regions");
-    if (!regions) return;
-
-    ml->derp_region_count = 0;
-    cJSON *region_obj;
-    cJSON_ArrayForEach(region_obj, regions) {
-        if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) break;
-        ml_derp_region_t *r = &ml->derp_regions[ml->derp_region_count];
+static void derp_map_add_region(microlink_t *ml, cJSON *region_obj);
+/* Keep the home region, and the first other usable region as the fallback
+ * ml_derp_connect() uses when the home region is not in the map. */
+static void derp_map_add_region(microlink_t *ml, cJSON *region_obj) {
+    {
+        cJSON *id = cJSON_GetObjectItem(region_obj, "RegionID");
+        uint16_t home = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+        bool is_home = id && (uint16_t)id->valuedouble == home;
+        if (!is_home && (ml->derp_regions[1].node_count > 0 ||
+                         cJSON_IsTrue(cJSON_GetObjectItem(region_obj, "Avoid")))) return;
+        ml_derp_region_t *r = &ml->derp_regions[is_home ? 0 : 1];
         memset(r, 0, sizeof(*r));
 
         cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
@@ -2022,9 +2038,8 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
                      r->nodes[ni].stun_only ? " stun-only" : "");
         }
 
-        ml->derp_region_count++;
+        ml->derp_region_count = ML_MAX_DERP_REGIONS;   /* an unused slot has node_count 0 */
     }
-    ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
 }
 
 /* MapResponse bodies are a 4-byte length (little-endian; big-endian also
@@ -2035,331 +2050,6 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
  * starts with '{' is taken as JSON without a prefix.
  * Returns the JSON offset (4 or 0) and sets *json_len (0 = unknown, use
  * what is there), or -1 if it is neither. */
-static int map_json_offset(const uint8_t *b, size_t have, size_t *json_len) {
-    if (have >= 5 && b[4] == '{') {
-        size_t le = (size_t)b[0] | ((size_t)b[1] << 8) | ((size_t)b[2] << 16) | ((size_t)b[3] << 24);
-        size_t be = ((size_t)b[0] << 24) | ((size_t)b[1] << 16) | ((size_t)b[2] << 8) | (size_t)b[3];
-        if (le > 0 && le < ML_JSON_BUFFER_SIZE) { *json_len = le; return 4; }
-        if (be > 0 && be < ML_JSON_BUFFER_SIZE) { *json_len = be; return 4; }
-    }
-    if (have >= 1 && b[0] == '{') { *json_len = 0; return 0; }
-    return -1;
-}
-
-static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
-    int64_t t_map_start = esp_timer_get_time();
-
-    /* Build MapRequest JSON */
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return -1;
-
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
-
-    char key_hex[65];
-    char key_str[80];
-    bytes_to_hex(ml->wg_public_key, 32, key_hex);
-    snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
-    cJSON_AddStringToObject(root, "NodeKey", key_str);
-
-    /* DiscoKey */
-    bytes_to_hex(ml->disco_public_key, 32, key_hex);
-    snprintf(key_str, sizeof(key_str), "discokey:%s", key_hex);
-    cJSON_AddStringToObject(root, "DiscoKey", key_str);
-
-    /* Stream=false for initial fetch */
-    cJSON_AddBoolToObject(root, "Stream", false);
-    cJSON_AddBoolToObject(root, "KeepAlive", true);
-    cJSON_AddStringToObject(root, "Compress", "");  /* Disable compression */
-
-    add_hostinfo(ml, root);
-
-    /* Include endpoints if STUN has already completed (Stream=false →
-     * control plane processes these, unlike Stream=true with Version >= 68) */
-    add_endpoints_to_json(ml, root);
-
-    char *json_str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!json_str) return -1;
-
-    size_t json_len = strlen(json_str);
-    ESP_LOGI(TAG, "MapRequest: %d bytes (Stream=false)", (int)json_len);
-
-    /* Build H2 HEADERS + DATA, stream ID 3 (stream 1 was register) */
-    uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
-    if (!h2_buf) { free(json_str); return -1; }
-
-    int h2_pos = 0;
-
-    int hdr_len = ml_h2_build_headers_frame(h2_buf + h2_pos, json_len + 512,
-                                              "POST", "/machine/map",
-                                              CTRL_HOST(ml), "application/json",
-                                              3, false);
-    if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
-    h2_pos += hdr_len;
-
-    int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
-                                            (uint8_t *)json_str, json_len,
-                                            3, true);
-    free(json_str);
-    if (data_len < 0) { free(h2_buf); return -1; }
-    h2_pos += data_len;
-
-    if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
-        free(h2_buf);
-        return -1;
-    }
-    free(h2_buf);
-
-    int64_t t_map_sent = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] MapRequest send: %ld ms", (long)((t_map_sent - t_map_start) / 1000));
-
-    /* Read MapResponse - accumulate ALL decrypted Noise frames first, then parse H2.
-     * This is critical because a single H2 frame can span multiple Noise frames
-     * (v1 does the same with h2_buffer).
-     * Smart timeout: extend to 60s for large tailnets (300+ peers = 240KB+). */
-    uint8_t *h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);  /* 512KB for 300+ peer tailnets */
-    if (!h2_recv) return -1;
-    size_t h2_total = 0;
-
-    /* JSON (H2 DATA payloads) is compacted in place into h2_recv after the
-     * response is complete, so a second buffer isn't needed. This keeps peak
-     * usage to one ML_H2_BUFFER_SIZE allocation, which matters on boards
-     * without PSRAM (e.g. ESP32-C3). */
-    uint8_t *resp_buf = h2_recv;
-    size_t json_total = 0;
-
-    /* Set extended recv timeout for large MapResponse (60 seconds) */
-    coord_set_rcv_timeout(ml, 60000);
-
-    uint64_t recv_start_ms = ml_get_time_ms();
-    uint64_t last_progress_ms = recv_start_ms;
-    size_t window_consumed = 0;
-
-    /* Read all Noise frames and accumulate decrypted H2 data.
-     * Scan for H2 END_STREAM flag (0x01) on DATA frames to know when the
-     * response is complete — without this, we wait for the full recv timeout
-     * (60s) before proceeding, which dominates connection time on cellular. */
-    bool got_end_stream = false;
-    for (int read_count = 0; read_count < 200; read_count++) {
-        /* Decrypt straight into h2_recv (no per-frame 64KB scratch buffer) */
-        size_t space = ML_H2_BUFFER_SIZE - h2_total;
-        int frame_len = noise_recv(ml, noise, h2_recv + h2_total, space);
-        if (frame_len <= 0) {
-            if (frame_len < 0 && space < 65536) {
-                ESP_LOGW(TAG, "H2 buffer full at %dKB, truncating", (int)(h2_total / 1024));
-            }
-            break;
-        }
-        h2_total += frame_len;
-        window_consumed += frame_len;
-
-        /* Scan newly accumulated data for H2 END_STREAM flag.
-         * H2 frame header: 3 bytes length + 1 byte type + 1 byte flags + 4 bytes stream ID.
-         * DATA frame type=0x00, END_STREAM flag=0x01.
-         * We scan from the start each time since frames may span Noise boundaries. */
-        size_t scan_pos = 0;
-        while (scan_pos + 9 <= h2_total) {
-            uint32_t f_len = (h2_recv[scan_pos] << 16) | (h2_recv[scan_pos + 1] << 8) | h2_recv[scan_pos + 2];
-            uint8_t f_type = h2_recv[scan_pos + 3];
-            uint8_t f_flags = h2_recv[scan_pos + 4];
-
-            if (scan_pos + 9 + f_len > h2_total) break;  /* Incomplete frame */
-
-            if ((f_type == 0x00 || f_type == 0x01) && (f_flags & 0x01)) {
-                /* DATA or HEADERS frame with END_STREAM: response complete.
-                 * (Headscale answers a Stream=false request with headers
-                 * only - an empty 200 - which used to wait out the 60 s
-                 * timeout and then loop forever.) */
-                got_end_stream = true;
-            }
-            scan_pos += 9 + f_len;
-        }
-
-        if (got_end_stream) {
-            ESP_LOGI(TAG, "H2 END_STREAM detected after %d Noise frames (%dKB, %lums)",
-                     read_count + 1, (int)(h2_total / 1024),
-                     (unsigned long)(ml_get_time_ms() - recv_start_ms));
-            break;
-        }
-
-        /* Progress logging every 5 seconds for large responses */
-        uint64_t now = ml_get_time_ms();
-        if (now - last_progress_ms > 5000) {
-            ESP_LOGI(TAG, "MapResponse: received %dKB so far (%d frames, %lums elapsed)",
-                     (int)(h2_total / 1024), read_count + 1,
-                     (unsigned long)(now - recv_start_ms));
-            last_progress_ms = now;
-        }
-
-        /* Proactive WINDOW_UPDATE at half our declared stream window to keep
-         * the server sending. Must update BOTH connection-level (stream 0) AND
-         * stream-level (stream 3) windows, otherwise the server stalls when
-         * either window exhausts. Scaled to ML_H2_BUFFER_SIZE (our declared
-         * INITIAL_WINDOW_SIZE) instead of a fixed 32KB — a hardcoded 32KB
-         * threshold silently truncates responses on configs with a smaller
-         * buffer (e.g. 16-32KB on boards without PSRAM): the server exhausts
-         * our declared window before this ever fires. */
-        if (window_consumed >= ML_H2_BUFFER_SIZE / 2) {
-            uint8_t wu_buf[26];  /* 2 WINDOW_UPDATE frames: 13 bytes each */
-            int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, (uint32_t)window_consumed);
-            wu_len += ml_h2_build_window_update(wu_buf + wu_len, 13, 3, (uint32_t)window_consumed);
-            if (wu_len > 0) {
-                noise_send(ml, noise, wu_buf, wu_len);
-            }
-            window_consumed = 0;
-        }
-    }
-
-    /* Restore normal recv timeout (5 seconds for long-poll) */
-    coord_set_rcv_timeout(ml, 5000);
-
-    ESP_LOGI(TAG, "Accumulated %dKB of H2 data from Noise frames (%lums)",
-             (int)(h2_total / 1024),
-             (unsigned long)(ml_get_time_ms() - recv_start_ms));
-
-    /* Now parse complete H2 frames from accumulated buffer */
-    int fpos = 0;
-    while (fpos + 9 <= (int)h2_total) {
-        uint32_t f_len = (h2_recv[fpos] << 16) | (h2_recv[fpos + 1] << 8) | h2_recv[fpos + 2];
-        uint8_t f_type = h2_recv[fpos + 3];
-        uint8_t f_flags = h2_recv[fpos + 4];
-        uint32_t f_stream = ((h2_recv[fpos + 5] & 0x7F) << 24) |
-                            (h2_recv[fpos + 6] << 16) |
-                            (h2_recv[fpos + 7] << 8) | h2_recv[fpos + 8];
-        fpos += 9;
-
-        ESP_LOGI(TAG, "  H2 frame: type=%d flags=0x%02x len=%lu stream=%lu",
-                 f_type, f_flags, (unsigned long)f_len, (unsigned long)f_stream);
-
-        if (fpos + (int)f_len > (int)h2_total) {
-            ESP_LOGW(TAG, "  Incomplete H2 frame at end (need %lu, have %d)",
-                     (unsigned long)f_len, (int)h2_total - fpos);
-            break;
-        }
-
-        if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
-            /* In-place compaction: json_total <= fpos, so memmove is safe */
-            memmove(resp_buf + json_total, h2_recv + fpos, f_len);
-            json_total += f_len;
-        }
-
-        fpos += f_len;
-    }
-
-    /* Send connection-level WINDOW_UPDATE to replenish HTTP/2 flow control.
-     * Stream 3 is already closed (END_STREAM received), so only update stream 0.
-     * Without this, the server's connection-level window exhausts on large responses. */
-    if (json_total > 0) {
-        uint8_t wu_buf[13];
-        int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, (uint32_t)json_total);
-        noise_send(ml, noise, wu_buf, wu_len);
-        ESP_LOGI(TAG, "Sent H2 WINDOW_UPDATE: %d bytes (connection level)", (int)json_total);
-    }
-
-    if (json_total == 0) {
-        ESP_LOGW(TAG, "Empty MapResponse");
-        free(resp_buf);
-        return -2;   /* server ignores Stream=false: caller switches to streaming */
-    }
-
-    ESP_LOGI(TAG, "MapResponse JSON: %d bytes", (int)json_total);
-
-    /* Give the unused tail of the receive buffer back to the heap before
-     * cJSON builds its DOM (+1 for the null terminator below). */
-    {
-        uint8_t *shrunk = realloc(resp_buf, json_total + 1);
-        if (shrunk) resp_buf = shrunk;
-    }
-
-    /* Hex dump first 32 bytes for debugging prefix issues */
-    {
-        int dump = json_total < 32 ? (int)json_total : 32;
-        char hexbuf[97];
-        for (int i = 0; i < dump; i++) {
-            sprintf(hexbuf + i * 3, "%02x ", resp_buf[i]);
-        }
-        hexbuf[dump * 3] = '\0';
-        ESP_LOGI(TAG, "MapResponse first %d bytes (hex): %s", dump, hexbuf);
-    }
-
-    /* Length prefix (4 bytes, little-endian) before the JSON: see map_json_offset */
-    char *parse_start = (char *)resp_buf;
-    size_t parse_len = json_total;
-    size_t prefixed_len = 0;
-    int json_offset = map_json_offset(resp_buf, json_total, &prefixed_len);
-    if (json_offset > 0) {
-        ESP_LOGI(TAG, "JSON starts at offset %d (skipping %d-byte prefix)", json_offset, json_offset);
-        parse_start += json_offset;
-        parse_len -= json_offset;
-        if (prefixed_len > 0 && prefixed_len < parse_len) parse_len = prefixed_len;  /* this message only */
-    } else if (json_offset < 0) {
-        ESP_LOGW(TAG, "MapResponse is neither length-prefixed nor plain JSON");
-    }
-
-    /* Null-terminate */
-    char saved = parse_start[parse_len];
-    parse_start[parse_len] = '\0';
-
-    cJSON *map_json = cJSON_Parse(parse_start);
-    parse_start[parse_len] = saved;
-
-    /* Raw JSON is no longer needed once the DOM exists — free it early */
-    free(resp_buf);
-    resp_buf = NULL;
-
-    if (!map_json) {
-        const char *err = cJSON_GetErrorPtr();
-        ESP_LOGE(TAG, "MapResponse JSON parse failed near: %.50s", err ? err : "unknown");
-        free(resp_buf);
-        return -1;
-    }
-
-    /* Debug: log all top-level fields in MapResponse (from v1 lines 3053-3072) */
-    {
-        log_map_health(map_json);
-        ESP_LOGI(TAG, "MapResponse top-level fields:");
-        cJSON *field = NULL;
-        cJSON_ArrayForEach(field, map_json) {
-            if (field->string) {
-                if (cJSON_IsArray(field))
-                    ESP_LOGI(TAG, "  - %s (array, size=%d)", field->string, cJSON_GetArraySize(field));
-                else if (cJSON_IsObject(field))
-                    ESP_LOGI(TAG, "  - %s (object)", field->string);
-                else if (cJSON_IsString(field))
-                    ESP_LOGI(TAG, "  - %s (string): %.40s", field->string, field->valuestring);
-                else if (cJSON_IsNumber(field))
-                    ESP_LOGI(TAG, "  - %s (number): %d", field->string, field->valueint);
-                else if (cJSON_IsBool(field))
-                    ESP_LOGI(TAG, "  - %s (bool): %s", field->string, cJSON_IsTrue(field) ? "true" : "false");
-                else
-                    ESP_LOGI(TAG, "  - %s (other)", field->string);
-            }
-        }
-    }
-
-    /* Extract self-node info */
-    parse_self_node_from_map(ml, map_json);
-
-    /* Parse peers */
-    parse_peers_from_map_response(ml, map_json);
-    ml_filter_update_from_map(map_json);
-    ml_wg_mgr_wake(ml);
-
-    /* Extract DERPMap if present — parse all regions and nodes */
-    parse_derp_map_from_map(ml, map_json);
-
-    cJSON_Delete(map_json);
-    free(resp_buf);
-
-    int64_t t_map_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] MapResponse recv+parse: %ld ms (total map: %ld ms, %dKB)",
-             (long)((t_map_done - t_map_sent) / 1000),
-             (long)((t_map_done - t_map_start) / 1000),
-             (int)(h2_total / 1024));
-
-    return 0;
-}
-
 /* ============================================================================
  * State: LONG_POLL - Start streaming MapRequest + process incremental updates
  * ========================================================================== */
@@ -2457,16 +2147,19 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise, bool omi
  * length means the stream is misaligned, not a big frame to buffer. */
 #define LP_H2_MAX_FRAME  16384u
 
+static void map_event(void *ctx, maps_event_t ev, const char *key, const char *sub,
+                      const char *json, size_t len);
+
 /* The reassembly state lives in ml->coord_st.lp (one per instance). */
 static void lp_reset(microlink_t *ml) {
     free(ml->coord_st.lp.h2);
-    free(ml->coord_st.lp.msg);
+    free(ml->coord_st.lp.maps.buf);
     memset(&ml->coord_st.lp, 0, sizeof(ml->coord_st.lp));
+    maps_init(&ml->coord_st.lp.maps, 16384, map_event, ml);
 }
 
-/* Grow *buf to hold at least need bytes: doubling from 1 KB (a keepalive is a
- * few dozen bytes), but never past limit (limit >= need) so the last step
- * doesn't overshoot to twice that. */
+/* Grow *buf to hold at least need bytes: doubling from 8 KB, but never past
+ * limit (limit >= need) so the last step doesn't overshoot to twice that. */
 static bool lp_reserve(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
     if (need <= *cap && *buf) return true;
     size_t ncap = *cap ? *cap : 1024;
@@ -2483,16 +2176,6 @@ static bool lp_reserve(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
     return true;
 }
 
-/* Free a reassembly buffer once nothing is left in it. The long-poll is idle
- * almost all the time, and lp_reserve() allocates again for the next frame, so
- * don't hold on to whatever size the largest message needed. */
-static void lp_release_if_empty(uint8_t **buf, size_t *cap, size_t len) {
-    if (len > 0) return;
-    free(*buf);
-    *buf = NULL;
-    *cap = 0;
-}
-
 static void log_map_health(cJSON *root) {
     cJSON *health = cJSON_GetObjectItem(root, "Health");
     if (health && cJSON_IsArray(health)) {
@@ -2505,44 +2188,69 @@ static void log_map_health(cJSON *root) {
     }
 }
 
-static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
-    cJSON *update_json = cJSON_ParseWithLength(json, len);
-    if (!update_json) {
-        ESP_LOGW(TAG, "Long-poll message: JSON parse failed (%u bytes)", (unsigned)len);
+/* One value from the map stream: parse just it and run the normal handlers
+ * on a one-entry MapResponse. */
+static void map_event(void *ctx, maps_event_t ev, const char *key, const char *sub,
+                      const char *json, size_t len) {
+    microlink_t *ml = ctx;
+    if (ev == MAPS_BEGIN) {
+        if (strcmp(key, "Peers") == 0) {
+            /* Our own Node (VPN IP) precedes the peers: let wg_mgr start now and
+             * drain the queue while they stream in, so it can stay short. */
+            if (ml->vpn_ip) xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
+            cJSON *w = cJSON_Parse("{\"Peers\":[]}");   /* opens a generation, even for an empty list */
+            if (w) parse_peers_from_map_response(ml, w); else ml->coord_st.lp.dropped = true;
+            cJSON_Delete(w);
+        } else if (strcmp(key, "DERPMap") == 0) {
+            memset(ml->derp_regions, 0, sizeof(ml->derp_regions));
+            ml->derp_region_count = 0;
+        }
         return;
     }
-    ESP_LOGD(TAG, "Long-poll MapResponse update (%u bytes)", (unsigned)len);
-    log_map_health(update_json);
-
-    /* Update VPN IP if present */
-    cJSON *node = cJSON_GetObjectItem(update_json, "Node");
-    if (node) {
-        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    if (new_ip != ml->vpn_ip) {
-                        ml->vpn_ip = new_ip;
-                        ESP_LOGI(TAG, "VPN IP updated via long-poll");
-                    }
-                }
-            }
+    if (ev == MAPS_MSG_END) {
+        if (ml->coord_st.lp.gen) {
+            cJSON *w = cJSON_Parse("{\"SyncDone\":true}");
+            if (w) parse_peers_from_map_response(ml, w);
+            cJSON_Delete(w);
         }
+        ml->coord_st.lp.gen = 0;
+        ml->coord_st.lp.dropped = false;
+        ml->coord_st.lp.msgs++;
+        ml_wg_mgr_wake(ml);
+        return;
     }
-
-    parse_peers_from_map_response(ml, update_json);
-    ml_filter_update_from_map(update_json);
-    ml_wg_mgr_wake(ml);
-
-    /* With streaming_map_fetch, DERPMap updates also arrive on this stream. */
-    if (ml->config.streaming_map_fetch) {
-        parse_derp_map_from_map(ml, update_json);
+    cJSON *item = ev == MAPS_ITEM ? cJSON_ParseWithLength(json, len) : NULL;
+    bool filter = strncmp(key, "PacketFilter", 12) == 0;
+    if (!item) {
+        ESP_LOGW(TAG, "Map field %s%s%s skipped (%s)", key, *sub ? "." : "", sub,
+                 ev == MAPS_TOO_BIG ? "over the item limit or out of memory" : "parse error");
+        ml->coord_st.lp.dropped = true;     /* never sweep peers after a loss */
+        if (!filter) return;
+        item = cJSON_CreateTrue();          /* not a rule array: ml_filter denies, as for any bad set */
+        if (!item) return;
     }
-    cJSON_Delete(update_json);
+    if (strcmp(key, "DERPMap") == 0) {
+        derp_map_add_region(ml, item);
+        cJSON_Delete(item);
+        return;
+    }
+    cJSON *root = cJSON_CreateObject(), *box = NULL;
+    if (root && (strcmp(key, "Node") == 0 || strcmp(key, "Health") == 0 || strcmp(key, "PacketFilter") == 0)) {
+        cJSON_AddItemToObject(root, key, item);
+    } else if (root && (box = filter ? cJSON_CreateObject() : cJSON_CreateArray()) != NULL) {
+        cJSON_AddItemToObject(root, key, box);
+        if (filter) cJSON_AddItemToObject(box, sub, item); else cJSON_AddItemToArray(box, item);
+    } else {
+        cJSON_Delete(item);
+        cJSON_Delete(root);
+        ml->coord_st.lp.dropped = true;
+        return;
+    }
+    if (strcmp(key, "Health") == 0) log_map_health(root);
+    else if (strcmp(key, "Node") == 0) parse_self_node_from_map(ml, root);
+    else if (filter) ml_filter_update_from_map(root);
+    else parse_peers_from_map_response(ml, root);
+    cJSON_Delete(root);
 }
 
 /* Read one Noise frame and append its plaintext to ml->coord_st.lp.h2.
@@ -2588,7 +2296,26 @@ typedef struct {
  * answered. Returns 0, or -1 on a protocol/size error (state reset). */
 static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_t *r) {
     size_t pos = 0;
-    while (pos + 9 <= ml->coord_st.lp.h2_len) {
+    while (pos < ml->coord_st.lp.h2_len) {
+        if (ml->coord_st.lp.data_left) {
+            size_t n = ml->coord_st.lp.h2_len - pos;
+            if (n > ml->coord_st.lp.data_left) n = ml->coord_st.lp.data_left;
+            r->data_bytes += n;
+            ml->coord_st.lp.data_left -= n;
+            if (ml->coord_st.lp.data_stream == 5) {
+                r->stream5_heard = true;
+                ml->coord_st.lp.bytes += n;
+                if (!maps_feed(&ml->coord_st.lp.maps, ml->coord_st.lp.h2 + pos, n)) {
+                    ESP_LOGE(TAG, "Malformed map stream; reconnecting");
+                    lp_reset(ml);
+                    return -1;
+                }
+                if (ml->coord_st.lp.data_left == 0 && (ml->coord_st.lp.data_flags & 0x01)) r->stream5_closed = true;
+            }
+            pos += n;
+            continue;
+        }
+        if (pos + 9 > ml->coord_st.lp.h2_len) break;
         const uint8_t *fh = ml->coord_st.lp.h2 + pos;
         uint32_t f_len = ((uint32_t)fh[0] << 16) | ((uint32_t)fh[1] << 8) | fh[2];
         uint8_t f_type = fh[3];
@@ -2601,33 +2328,20 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
             lp_reset(ml);
             return -1;
         }
+        if (f_type == 0x00 && f_len > 0) {
+            ml->coord_st.lp.data_left = f_len;
+            ml->coord_st.lp.data_stream = f_stream;
+            ml->coord_st.lp.data_flags = f_flags;
+            pos += 9;
+            continue;
+        }
         if (pos + 9 + f_len > ml->coord_st.lp.h2_len) break;  /* partial frame: wait for more */
         const uint8_t *payload = fh + 9;
 
         if (f_type == 0x00) {  /* DATA */
-            r->data_bytes += f_len;
-            if (f_stream == 5) {
+            if (f_stream == 5) {     /* empty DATA frame */
                 r->stream5_heard = true;
-                if (f_len > 0) {
-                    size_t need = ml->coord_st.lp.msg_len + f_len + 1;
-                    if (need > (size_t)ML_JSON_BUFFER_SIZE ||
-                        !lp_reserve(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, need,
-                                    (size_t)ML_JSON_BUFFER_SIZE)) {
-                        ESP_LOGE(TAG, "Long-poll message exceeds %u KB buffer; reconnecting",
-                                 (unsigned)(ML_JSON_BUFFER_SIZE / 1024));
-                        lp_reset(ml);
-                        return -1;
-                    }
-                    memcpy(ml->coord_st.lp.msg + ml->coord_st.lp.msg_len, payload, f_len);
-                    ml->coord_st.lp.msg_len += f_len;
-                }
-                if (f_flags & 0x01) {
-                    ESP_LOGW(TAG, "Long-poll stream ended by server (END_STREAM)");
-                    r->stream5_closed = true;
-                }
-            } else if (f_len > 0) {
-                ESP_LOGD(TAG, "H2 stream %lu DATA: %lu bytes (discarded)",
-                         (unsigned long)f_stream, (unsigned long)f_len);
+                if (f_flags & 0x01) r->stream5_closed = true;
             }
         } else if (f_type == 0x01 && f_stream == 5 && (f_flags & 0x01)) {
             /* HEADERS with END_STREAM on 5: a response without a body (an
@@ -2666,35 +2380,12 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
     if (pos > 0) {
         memmove(ml->coord_st.lp.h2, ml->coord_st.lp.h2 + pos, ml->coord_st.lp.h2_len - pos);
         ml->coord_st.lp.h2_len -= pos;
-    }
-    lp_release_if_empty(&ml->coord_st.lp.h2, &ml->coord_st.lp.h2_cap, ml->coord_st.lp.h2_len);
-    return 0;
-}
-
-/* Handle every complete length-prefixed MapResponse message in ml->coord_st.lp.msg and
- * keep a trailing partial one. Returns 0, or -1 on a bad length (state reset). */
-static int lp_drain_messages(microlink_t *ml) {
-    size_t mpos = 0;
-    while (ml->coord_st.lp.msg_len - mpos >= 4) {
-        const uint8_t *m = ml->coord_st.lp.msg + mpos;
-        uint32_t mlen = (uint32_t)m[0] | ((uint32_t)m[1] << 8) |
-                        ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
-        if (mlen > (uint32_t)ML_JSON_BUFFER_SIZE) {
-            ESP_LOGE(TAG, "Long-poll message length %lu invalid; reconnecting", (unsigned long)mlen);
-            lp_reset(ml);
-            return -1;
+        if (ml->coord_st.lp.h2_len == 0) {
+            free(ml->coord_st.lp.h2);
+            ml->coord_st.lp.h2 = NULL;
+            ml->coord_st.lp.h2_cap = 0;
         }
-        if (ml->coord_st.lp.msg_len - mpos - 4 < mlen) break;  /* incomplete message */
-        if (mlen > 0) {
-            lp_handle_message(ml, (const char *)(m + 4), mlen);
-        }
-        mpos += 4 + mlen;
     }
-    if (mpos > 0) {
-        memmove(ml->coord_st.lp.msg, ml->coord_st.lp.msg + mpos, ml->coord_st.lp.msg_len - mpos);
-        ml->coord_st.lp.msg_len -= mpos;
-    }
-    lp_release_if_empty(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, ml->coord_st.lp.msg_len);
     return 0;
 }
 
@@ -2730,148 +2421,23 @@ static void lp_send_window_update(microlink_t *ml, ml_noise_state_t *noise,
  * succeeds — in the reverse order we would try to connect to DERP without
  * a DERPMap and fail (same symptom as getting stuck with Stream=false). */
 static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
-    int64_t t_map_start = esp_timer_get_time();
-
-    /* The initial netmap can be large, so wait up to 60 seconds (same as do_fetch_peers) */
     coord_set_rcv_timeout(ml, 60000);
-
-    uint64_t recv_start_ms = ml_get_time_ms();
-    uint64_t last_progress_ms = recv_start_ms;
-    uint32_t window_consumed = 0;
-
-    size_t msg_len = 0;           /* Body length from the length prefix (0 = not yet known) */
-    size_t msg_off = 0;           /* Body start offset (= prefix length) */
-    bool msg_complete = false;
-    bool stream_closed = false;
-
-    for (int read_count = 0; read_count < 200 && !msg_complete && !stream_closed; read_count++) {
-        if (lp_read_frame(ml, noise) <= 0) break;  /* timeout, or error (state reset) */
-
-        /* Consume only complete H2 frames, in order. An H2 frame can span
-         * multiple Noise frames; a partial one stays in ml->coord_st.lp.h2. */
+    uint64_t t0 = ml_get_time_ms();
+    uint32_t window = 0;
+    int rc = 0;
+    while (ml->coord_st.lp.msgs == 0) {
         lp_h2_result_t h2 = {0};
-        if (lp_consume_h2(ml, noise, &h2) < 0) break;
-        window_consumed += h2.data_bytes;
-        stream_closed = h2.stream5_closed;
-
-        /* Message completion check: 4-byte length prefix at the start.
-         * Tailscale / headscale write it little-endian, but as a safeguard
-         * against implementation differences, try BE if the LE value is
-         * implausible; raw JSON without a prefix (starting with '{') is
-         * considered complete once it parses fully. */
-        const uint8_t *mb = ml->coord_st.lp.msg;
-        size_t have = ml->coord_st.lp.msg_len;
-        if (msg_len == 0 && have >= 5) {
-            size_t plen = 0;
-            if (map_json_offset(mb, have, &plen) == 4) {
-                msg_len = plen;
-                msg_off = 4;
-            }
-        }
-        if (msg_len > 0 && have >= msg_off + msg_len) {
-            msg_complete = true;
-            ESP_LOGI(TAG, "Initial netmap complete: %d bytes (%lums)",
-                     (int)msg_len, (unsigned long)(ml_get_time_ms() - recv_start_ms));
-        } else if (msg_len == 0 && have > 0 && mb[0] == '{') {
-            cJSON *probe = cJSON_ParseWithLength((const char *)mb, have);
-            if (probe) {
-                cJSON_Delete(probe);
-                msg_len = have;
-                msg_off = 0;
-                msg_complete = true;
-                ESP_LOGI(TAG, "Initial netmap complete (no length prefix): %d bytes",
-                         (int)msg_len);
-            }
-        }
-
-        uint64_t now = ml_get_time_ms();
-        if (!msg_complete && now - last_progress_ms > 5000) {
-            ESP_LOGI(TAG, "Initial netmap: %d of %d bytes so far (%lums elapsed)",
-                     (int)have, (int)(msg_off + msg_len), (unsigned long)(now - recv_start_ms));
-            last_progress_ms = now;
-        }
-
-        /* Every 32KB, replenish flow control with WINDOW_UPDATE (connection
-         * level + stream 5) so the server never stalls sending (same
-         * pattern as do_fetch_peers). */
-        if (window_consumed >= 32768) {
-            lp_send_window_update(ml, noise, window_consumed, true);
-            window_consumed = 0;
-        }
+        if (ml_shutdown_requested(ml) || lp_read_frame(ml, noise) <= 0 ||
+            lp_consume_h2(ml, noise, &h2) < 0 || h2.stream5_closed) { rc = -1; break; }
+        window += h2.data_bytes;
+        if (window >= 32768) { lp_send_window_update(ml, noise, window, true); window = 0; }
     }
-
-    /* Restore the normal recv timeout (5 seconds) */
     coord_set_rcv_timeout(ml, 5000);
-
-    /* Replenish the remaining flow control. Stream 5 stays open (the
-     * long-poll continues), so always replenish the stream level as well,
-     * not just the connection level. */
-    lp_send_window_update(ml, noise, window_consumed, true);
-
-    if (!msg_complete) {
-        ESP_LOGW(TAG, "Initial netmap not received (got %d bytes, stream %s)",
-                 (int)ml->coord_st.lp.msg_len, stream_closed ? "closed" : "open");
-        lp_reset(ml);
-        return -1;
-    }
-
-    /* Parse the body (skipping the prefix), cut at msg_len. */
-    cJSON *map_json = cJSON_ParseWithLength((const char *)ml->coord_st.lp.msg + msg_off, msg_len);
-    if (!map_json) {
-        const char *err = cJSON_GetErrorPtr();
-        ESP_LOGE(TAG, "Initial netmap JSON parse failed near: %.50s", err ? err : "unknown");
-        lp_reset(ml);
-        return -1;
-    }
-
-    /* Hand whatever follows the netmap to the long-poll reassembler. */
-    size_t used = msg_off + msg_len;
-    memmove(ml->coord_st.lp.msg, ml->coord_st.lp.msg + used, ml->coord_st.lp.msg_len - used);
-    ml->coord_st.lp.msg_len -= used;
-    /* The buffer grew to the netmap size; long-poll deltas are small, so
-     * don't hold that block for the whole session. lp_reserve() grows it
-     * again if a large delta arrives. */
-    lp_release_if_empty(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, ml->coord_st.lp.msg_len);
-    if (ml->coord_st.lp.msg_cap > 8192 && ml->coord_st.lp.msg_len < 8192) {
-        uint8_t *nb = ml_psram_malloc(8192);
-        if (nb) {
-            memcpy(nb, ml->coord_st.lp.msg, ml->coord_st.lp.msg_len);
-            free(ml->coord_st.lp.msg);
-            ml->coord_st.lp.msg = nb;
-            ml->coord_st.lp.msg_cap = 8192;
-        }
-    }
-    if (ml->coord_st.lp.msg_len > 0 || ml->coord_st.lp.h2_len > 0) {
-        ESP_LOGI(TAG, "Initial netmap: %u message + %u H2 bytes after it kept for the long-poll",
-                 (unsigned)ml->coord_st.lp.msg_len, (unsigned)ml->coord_st.lp.h2_len);
-    }
-
-    /* Ingest self-node info / peers / DERPMap (via the same shared parsers
-     * as do_fetch_peers — the DERP connection relies on the DERPMap being
-     * reliably parsed here). */
-    log_map_health(map_json);
-    parse_self_node_from_map(ml, map_json);
-    parse_peers_from_map_response(ml, map_json);
-    ml_filter_update_from_map(map_json);
-    ml_wg_mgr_wake(ml);
-    parse_derp_map_from_map(ml, map_json);
-    cJSON_Delete(map_json);
-
-    /* Updates that arrived complete behind the netmap apply on top of it. */
-    if (lp_drain_messages(ml) < 0) return -1;
-
-    if (stream_closed) {
-        /* The netmap is applied, but this stream can't carry updates. */
-        ESP_LOGW(TAG, "Map stream closed by the server after the initial netmap");
-        lp_reset(ml);
-        return -1;
-    }
-
-    int64_t t_map_done = esp_timer_get_time();
-    ESP_LOGI(TAG, "[TIMING] Initial netmap recv+parse: %ld ms (%dKB)",
-             (long)((t_map_done - t_map_start) / 1000), (int)(msg_len / 1024));
-
-    return 0;
+    if (rc == 0) lp_send_window_update(ml, noise, window, true);
+    ESP_LOGI(TAG, "Initial netmap: %s, %u bytes in %lu ms", rc ? "FAILED" : "ok",
+             (unsigned)ml->coord_st.lp.bytes, (unsigned long)(ml_get_time_ms() - t0));
+    if (rc) lp_reset(ml);
+    return rc;
 }
 
 /* Send a "lite" endpoint update to the control plane.
@@ -2992,8 +2558,6 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
     /* Replenish HTTP/2 flow control (connection + stream level). */
     lp_send_window_update(ml, noise, h2.data_bytes, h2.stream5_heard);
 
-    /* Extract complete length-prefixed MapResponse messages. */
-    if (lp_drain_messages(ml) < 0) return -1;
 
     if (h2.stream5_closed) {
         /* Reconnect now rather than waiting for the watchdog. */
@@ -3197,26 +2761,6 @@ void ml_coord_task(void *arg) {
                 if (do_start_long_poll(ml, &noise, false) < 0 ||
                     do_read_initial_netmap(ml, &noise) < 0) {
                     ESP_LOGW(TAG, "Streaming MapRequest failed, will retry");
-                    coord_close_conn(ml);
-                    state = COORD_RECONNECTING;
-                    break;
-                }
-            } else {
-                int fr = do_fetch_peers(ml, &noise);
-                if (fr == -2) {
-                    /* Headscale-style servers send no netmap for Stream=false.
-                     * Switch to the streaming initial fetch (as the official
-                     * client always does) and reconnect right away. */
-                    ESP_LOGW(TAG, "Control server sent no netmap for Stream=false; "
-                                  "switching to streaming map fetch");
-                    ml->config.streaming_map_fetch = true;
-                    coord_close_conn(ml);
-                    reconnect_attempts = 0;
-                    state = COORD_RECONNECTING;
-                    break;
-                }
-                if (fr < 0) {
-                    ESP_LOGW(TAG, "MapRequest failed, will retry");
                     coord_close_conn(ml);
                     state = COORD_RECONNECTING;
                     break;

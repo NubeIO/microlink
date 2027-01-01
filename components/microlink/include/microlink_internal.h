@@ -18,6 +18,7 @@
 #include "microlink.h"
 #include "ml_config_httpd.h"
 #include "ml_routes.h"
+#include "../src/ml_mapstream.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -62,19 +63,19 @@ extern "C" {
 #define ML_TASK_APP_CORE        1
 #endif
 
-#define ML_TASK_NET_IO_STACK    (8 * 1024)
+#define ML_TASK_NET_IO_STACK    (4 * 1024)
 #define ML_TASK_NET_IO_PRIO     7
 #define ML_TASK_NET_IO_CORE     0
 
-#define ML_TASK_DERP_TX_STACK   (14 * 1024)
+#define ML_TASK_DERP_TX_STACK   (7 * 1024)
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
-#define ML_TASK_COORD_STACK     (12 * 1024)
+#define ML_TASK_COORD_STACK     (6 * 1024)
 #define ML_TASK_COORD_PRIO      5
 #define ML_TASK_COORD_CORE      ML_TASK_APP_CORE
 
-#define ML_TASK_WG_MGR_STACK    (8 * 1024)
+#define ML_TASK_WG_MGR_STACK    (5 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
 #define ML_TASK_WG_MGR_CORE     ML_TASK_APP_CORE
 
@@ -100,14 +101,14 @@ extern "C" {
  * ml_net_io.c is non-blocking, so an overflow here is a silent drop; at 8 a
  * bulk transfer lost enough packets to collapse TCP. Each slot holds a
  * pointer and a few fields, not the packet. */
-#define ML_WG_RX_QUEUE_DEPTH    64
+#define ML_WG_RX_QUEUE_DEPTH    24
 #define ML_STUN_RX_QUEUE_DEPTH  4
 #define ML_COORD_CMD_QUEUE_DEPTH 4
-#define ML_PEER_UPDATE_QUEUE_DEPTH 400
+#define ML_PEER_UPDATE_QUEUE_DEPTH 16
 
 /* Protocol limits */
 #define ML_MAX_PEERS            CONFIG_ML_MAX_PEERS
-#define ML_MAX_ENDPOINTS        8
+#define ML_MAX_ENDPOINTS        4
 #define ML_MAX_PACKET_SIZE      1500
 #define ML_DERP_MAX_FRAME       (ML_MAX_PACKET_SIZE + 64)
 
@@ -389,8 +390,8 @@ typedef struct {
  * DERP Map Types (parsed from MapResponse, used by coord + STUN)
  * ========================================================================== */
 
-#define ML_MAX_DERP_REGIONS     32
-#define ML_MAX_DERP_NODES       4
+#define ML_MAX_DERP_REGIONS     2   /* [0] home, [1] first usable fallback */
+#define ML_MAX_DERP_NODES       2
 
 typedef struct {
     char hostname[64];
@@ -471,7 +472,13 @@ typedef struct {
     /* Long-poll stream reassembly */
     struct {
         uint8_t *h2;   size_t h2_len,  h2_cap;    /* undecoded H2 bytes */
-        uint8_t *msg;  size_t msg_len, msg_cap;   /* stream-5 payload bytes */
+        uint32_t data_left;                       /* rest of a DATA frame being consumed */
+        uint32_t data_stream; uint8_t data_flags;
+        maps_t maps;                              /* stream-5 payload parser */
+        uint32_t msgs;                            /* complete MapResponses handled */
+        uint32_t gen;                             /* full list being received (0 = none) */
+        bool dropped, derp_cleared;
+        size_t bytes;
     } lp;
     /* Server proactive frames (kept between handshake and H2 preface) */
     uint8_t *extra_data;

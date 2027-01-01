@@ -1,0 +1,8 @@
+# Low-memory profile for boards without PSRAM (this fork's low-memory branch).
+# Use: idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;../sdkconfig.lowmem.defaults" build
+# ML_MAX_PEERS is the number of devices talked to at once, about 1.6 KB each.
+CONFIG_ML_MAX_PEERS=4
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+# CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is not set
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048
+CONFIG_LWIP_MAX_SOCKETS=10

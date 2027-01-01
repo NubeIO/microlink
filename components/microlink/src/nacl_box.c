@@ -456,7 +456,12 @@ int nacl_box_beforenm(uint8_t *shared_key,
  * active peers than slots, and a miss costs exactly what the old path did.
  * ------------------------------------------------------------------------- */
 
+#include "sdkconfig.h"
+#ifdef CONFIG_ML_MAX_PEERS
+#define NACL_SHARED_CACHE_SLOTS (CONFIG_ML_MAX_PEERS + 2)
+#else
 #define NACL_SHARED_CACHE_SLOTS 24
+#endif
 
 static struct {
     uint8_t peer_pk[32];

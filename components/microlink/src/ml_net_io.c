@@ -104,7 +104,9 @@ void ml_net_io_task(void *arg) {
     microlink_t *ml = (microlink_t *)arg;
     ESP_LOGI(TAG, "Net I/O task started (Core %d)", xPortGetCoreID());
 
-    uint8_t udp_buf[ML_MAX_PACKET_SIZE + 64];
+    const size_t udp_buf_len = ML_MAX_PACKET_SIZE + 64;
+    uint8_t *udp_buf = malloc(udp_buf_len);
+    if (!udp_buf) ml_task_exit(ml, ML_TASK_BIT_NET_IO);
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
 
@@ -160,7 +162,7 @@ void ml_net_io_task(void *arg) {
             for (int drained = 0; drained < 32; drained++) {
                 struct sockaddr_in src_addr;
                 socklen_t addr_len = sizeof(src_addr);
-                int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf),
+                int n = ml_recvfrom(ml->disco_sock4, udp_buf, udp_buf_len,
                                     MSG_DONTWAIT,
                                     (struct sockaddr *)&src_addr, &addr_len);
                 if (n <= 0) break;
@@ -177,7 +179,7 @@ void ml_net_io_task(void *arg) {
         if (ml->stun_sock >= 0 && FD_ISSET(ml->stun_sock, &read_fds)) {
             struct sockaddr_in src_addr;
             socklen_t addr_len = sizeof(src_addr);
-            int n = ml_recvfrom(ml->stun_sock, udp_buf, sizeof(udp_buf), 0,
+            int n = ml_recvfrom(ml->stun_sock, udp_buf, udp_buf_len, 0,
                              (struct sockaddr *)&src_addr, &addr_len);
             if (n > 0) {
                 uint8_t *pkt_data = malloc(n);
@@ -201,7 +203,7 @@ void ml_net_io_task(void *arg) {
         if (ml->stun_sock6 >= 0 && FD_ISSET(ml->stun_sock6, &read_fds)) {
             struct sockaddr_in6 src_addr6;
             socklen_t addr_len = sizeof(src_addr6);
-            int n = ml_recvfrom(ml->stun_sock6, udp_buf, sizeof(udp_buf), 0,
+            int n = ml_recvfrom(ml->stun_sock6, udp_buf, udp_buf_len, 0,
                              (struct sockaddr *)&src_addr6, &addr_len);
             if (n > 0) {
                 uint8_t *pkt_data = malloc(n);
@@ -222,6 +224,7 @@ void ml_net_io_task(void *arg) {
         }
     }
 
+    free(udp_buf);
     ESP_LOGI(TAG, "Net I/O task exiting");
     ml_task_exit(ml, ML_TASK_BIT_NET_IO);
 }
